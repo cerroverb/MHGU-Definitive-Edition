@@ -19,7 +19,9 @@ SECTIONS
     .dynsym  : { *(.dynsym) } :rodata
     .dynstr  : { *(.dynstr) } :rodata
     .hash    : { *(.hash) } :rodata
+    HIDDEN(__rel_dyn_start = .);        /* forge_plugin.c relocate_main_refs */
     .rel.dyn : { *(.rel.dyn) } :rodata
+    HIDDEN(__rel_dyn_end = .);
     .rel.plt : { *(.rel.plt) } :rodata
 
     . = ALIGN(0x1000);

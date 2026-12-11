@@ -12,6 +12,9 @@ _start:
 __module_start:
     b       1f
     .word   __mod0 - _start
+.if PORT_FORGE
+    .space  0x78                        @ 0x08..0x80: the NRO header (tools/nso.py elf2nro), a Forge plugin's format
+.endif
 1:  bx      lr
 
     .align 2
@@ -31,7 +34,11 @@ __mod0:
     .hidden g_main_base
     .align 2
 g_main_base:
+.if PORT_FORGE
+    .word   0                           @ Forge plugin: forge_plugin.c asks Forge where main is
+.else
     .word   __module_start - MAIN_GAP
+.endif
 
     .text
     .include "hooks.inc"

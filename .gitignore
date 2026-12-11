@@ -16,6 +16,7 @@ ryuroot/
 save-backup-*/
 # build output, caches
 module/out/
+module/out_forge/
 installer/target/
 installer/dist/
 __pycache__/

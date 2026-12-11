@@ -82,6 +82,34 @@ def elf2nso(elf):
     return bytes(hdr + body)
 
 
+def elf2nro(elf):
+    """NRO (flat: file offset = memory offset) from a linked ELF whose first 0x80 bytes of text are free for the header
+    (crt0.S, PORT_FORGE): u32 at 4 = MOD0 offset (kept from crt0), "NRO0" at 0x10, file size at 0x18, the text / ro /
+    data segments (offset, size) at 0x20, bss size at 0x38, build id at 0x40. Layout as switchbrew's NRO page
+    describes it."""
+    assert elf[:4] == b'\x7fELF' and elf[4] == 1, 'need ELF32'
+    phoff, = struct.unpack_from('<I', elf, 0x1C)
+    phentsize, phnum = struct.unpack_from('<HH', elf, 0x2A)
+    loads = []
+    for i in range(phnum):
+        p_type, off, vaddr, paddr, filesz, memsz, flags, align = struct.unpack_from('<8I', elf, phoff + i * phentsize)
+        if p_type == 1: loads.append((vaddr, off, filesz, memsz, flags))
+    loads.sort()
+    assert len(loads) == 3 and [l[4] & 7 for l in loads] == [5, 4, 6], 'need R-X, R--, RW- PT_LOADs: %r' % loads
+    assert loads[0][0] == 0 and all(l[0] % 0x1000 == 0 for l in loads)
+    page = lambda n: (n + 0xFFF) & ~0xFFF
+    data_size = page(loads[2][2])
+    img = bytearray(loads[2][0] + data_size)
+    for vaddr, off, filesz, _, _ in loads:
+        img[vaddr:vaddr + filesz] = elf[off:off + filesz]
+    assert not any(img[8:0x80]), 'the first 0x80 bytes of text are not free for the NRO header'
+    struct.pack_into('<4s3I', img, 0x10, b'NRO0', 0, len(img), 0)
+    struct.pack_into('<6I', img, 0x20, 0, loads[1][0], loads[1][0], loads[2][0] - loads[1][0], loads[2][0], data_size)
+    struct.pack_into('<I', img, 0x38, page(loads[2][3]) - data_size)
+    img[0x40:0x60] = hashlib.sha256(bytes(img[0x80:])).digest()
+    return bytes(img)
+
+
 if __name__ == '__main__':
     cmd = sys.argv[1]
     if cmd == 'info':

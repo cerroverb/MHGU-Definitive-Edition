@@ -4,6 +4,8 @@
   build.py install    also install into the Ryujinx mod folder: exefs/, every data file (monsters', shared packages')
                       (romfs/nativeNX/mhgu_de/<name>.bin, always) and the monsters' assets (romfs/...); PORT_ASSETS =
                       comma-separated packages whose assets to install (default: all, "none" = none)
+  PORT_FORGE=1 build.py   the module as a Forge plugin instead: module/out_forge/mhgu_de.nro (for romfs
+                      nativeNX/plugins/) and an IPS of the word patches alone (FORGE below; no install)
 
 Hooks: (name, main offset of the hooked instruction). The two instructions at the site
 are moved into the trampoline, so they must not be pc-relative or branches (checked).
@@ -51,6 +53,7 @@ MAIN_BUILD_ID = 'FB08F1D20FD1204FE7070672777F869B'
 MODULE_BASE = 0x2E19000   # subsdk1 lands where sdk was (Ryujinx log: image 3)
 MAIN_BASE = 0x704000      # main (image 1)
 MAIN_IMAGE_END = 0x2147000  # text + ro + data + bss
+MAIN_TEXT_END = 0x13F1DEC   # text (main's NSO header)
 # Only the GAP between main and subsdk1 is fixed: the bases themselves move with the loader (yuzu / Eden put an
 # argument area after rtld, so their main is not at 0x704000; Ryujinx's is). Nothing in the module or the IPS uses
 # an absolute address: main addresses are relocated by rtld from the module's own base (crt0.S g_main_base,
@@ -59,9 +62,22 @@ MAIN_IMAGE_END = 0x2147000  # text + ro + data + bss
 MAIN_GAP = MODULE_BASE - MAIN_BASE
 HOOKWIN_SPAN = 0x40000      # entry granularity: `add pc, pc, #X << 18` reaches tramp - site - 8 = X * 0x40000
 
+# Forge plugin build (PORT_FORGE=1, module/forge_plugin.c): the module as out_forge/mhgu_de.nro for romfs
+# nativeNX/plugins/, loaded by Forge (github.com/Fexty12573/forge, or MHGU Recomp's own) in place of subsdk1, so it
+# can run beside another mod's exefs/subsdk1. The hooks go through forge_hook_create, where a second hook on one
+# function is chained, the IPS keeps only the word patches (no jump into a module), and the plugin writes the
+# literals that address its tables. Forge puts a plugin anywhere, so there is no fixed gap to main: a main address
+# is linked as the module's base + FORGE_MAIN_MARK + offset, an R_ARM_RELATIVE word like any other, which
+# forge_plugin.c turns into main's address at start (relocate_main_refs).
+FORGE = os.environ.get('PORT_FORGE') == '1'
+FORGE_MAIN_MARK = 0x40000000   # past any module offset, so a relocated word tells a main address from one of ours
+FORGE_IMPORTS = {'forge_hook_create', 'forge_mem_getMainTextAddr'}   # what the plugin may import
+FORGE_NRO = 'mhgu_de.nro'
+
 
 def main_ref(off):
     """assembler expression for main + off, relocated by rtld (R_ARM_RELATIVE against the module's own base)"""
+    if FORGE: return '(__module_start + 0x%x)' % (FORGE_MAIN_MARK + off)
     return '(__module_start - 0x%x)' % (MAIN_GAP - off) if off <= MAIN_GAP else '(__module_start + 0x%x)' % (off - MAIN_GAP)
 # install target: the test data dir by default (tools/ryutest.sh); GOG_MOD_ROOT=~/.config/Ryujinx/mods for the real one
 MOD_ROOT = os.path.expanduser(os.environ.get('GOG_MOD_ROOT', os.path.join(ROOT, 'ryuroot', 'mods')))
@@ -983,6 +999,19 @@ def equip_box_patches(img):
 def equip_size_asm():
     """the size calls' trampolines (EQUIP_SIZE_CALLS), each entered from its call's site through the hook window
     with lr free (the call would have set it), r0 = sUserInfo; GU's function, equip_size_c, back at the call + 4"""
+    if FORGE:
+        # Forge's hook takes two words, a size call is one: the plugin hooks GU's function at its entry instead
+        # (forge_tables_asm), and forge_plugin.c equip_size_forge_c tells the calls above by their return address.
+        # Entered as the function (r0 = sUserInfo); equip_size_gu is Forge's original, written by forge_plugin.c.
+        return '\n'.join([
+            '    .pushsection .data.hookret, "aw"', '    .align 2', '    .global equip_size_gu',
+            '    .hidden equip_size_gu', 'equip_size_gu: .word 0', '    .popsection',
+            '    .global equip_size_forge', '    .hidden equip_size_forge', '    .align 2', 'equip_size_forge:',
+            '    push    {r4-r11, lr}', '    push    {r0}', '    ldr     ip, .Leqsize_gu', '.Leqsize_pc:',
+            '    add     ip, pc, ip', '    ldr     ip, [ip]', '    blx     ip', '    ldr     r1, [sp]',
+            '    ldr     r2, [sp, #36]', '    add     r3, sp, #4', '    bl      equip_size_forge_c',
+            '    add     sp, sp, #4', '    pop     {r4-r11, pc}',
+            '.Leqsize_gu: .word equip_size_gu - (.Leqsize_pc + 8)']) + '\n'
     out = ['    .pushsection .data.hookret, "aw"', '    .align 2',
            'equip_size_gu: .word %s' % main_ref(EQUIP_SIZE_FN), '    .popsection']
     for site, reg in EQUIP_SIZE_CALLS:
@@ -1285,11 +1314,12 @@ def stage_alias(m):
     assert (55 in st['kinds']) == bool(st.get('wholemap_k')), st
     return st
 
-OUT =os.path.join(HERE, 'out')
+OUT =os.path.join(HERE, 'out_forge' if FORGE else 'out')
 EXTRA_DEFINES = ['-D' + d for d in os.environ.get('GOG_DEFINES', '').split()]
 CFLAGS = ['--target=armv7a-none-eabihf', '-mcpu=cortex-a57', '-marm', '-mfloat-abi=hard',
           '-fPIC', '-fvisibility=hidden', '-ffreestanding', '-fno-builtin', '-nostdlib', '-O2', '-Wall', '-Wextra',
           '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables']
+CFLAGS += ['-DFORGE_MAIN_MARK=0x%x' % FORGE_MAIN_MARK, '-DFORGE_MAIN_END=0x%x' % MAIN_IMAGE_END]   # forge_plugin.c
 
 
 def run(*a):
@@ -1375,7 +1405,12 @@ def trampoline(img, name, site):
         t, d = jump_main(name, 'exit', MID_EXIT[name])
         lits += ['.L%s_exit:' % name] + t
         data += d
-    for k in range(2):
+    # Forge plugin: the two words are not replayed here but by Forge's original, which forge_plugin.c has written to
+    # name_ret: at a function's entry that runs the function (and an earlier hook of another plugin), inside one its
+    # two words and then site + 8 (forge_own_tail: sites whose words read pc keep this replay, as Forge's copy of
+    # them would read the wrong pc)
+    own = not FORGE or forge_own_tail(img, site)
+    for k in range(2 if own else 0):
         a = site + 4 * k
         w = struct.unpack_from('<I', img, a)[0]
         if (w & 0xFF000000) == 0xEB000000:          # bl (AL): called through ip, free at a call (AAPCS)
@@ -1397,9 +1432,131 @@ def trampoline(img, name, site):
         else:
             sys.exit('hook %s: instruction %08x at %x cannot be displaced' % (name, w, a))
     t, d = jump_main(name, 'ret', site + 8)          # back to main at site + 8
+    if not own: d = ['    .global %s_ret' % name, '    .hidden %s_ret' % name, '%s_ret: .word 0' % name]
     out += t + lits
     out += ['    .pushsection .data.hookret, "aw"', '    .align 2'] + d + data + ['    .popsection']
     return '\n'.join(out)
+
+
+def word_at(img, a):
+    return struct.unpack_from('<I', img, a)[0]
+
+
+def forge_own_tail(img, site):
+    """Forge plugin: a hook whose two words read pc replays them in its trampoline (a site inside a function only)"""
+    return any(is_ldr_pc_lit(w) or (w & 0xFF000000) == 0xEB000000 for w in (word_at(img, site), word_at(img, site + 4)))
+
+
+def is_return(w):
+    """bx rN, pop {.., pc}, ldr pc, [sp], #4 (AL): where a function may end"""
+    return (w & 0xFFFFFFF0) == 0xE12FFF10 or (w & 0xFFFF8000) == 0xE8BD8000 or w == 0xE49DF004
+
+
+def bl_targets(img):
+    """every b / bl target in main's text: function entries as far as direct calls tell"""
+    out = set()
+    for a in range(0, MAIN_TEXT_END, 4):
+        w = word_at(img, a)
+        if (w >> 24) & 0xF == 0xB and w >> 28 != 0xF:
+            off = w & 0xFFFFFF
+            if off & 0x800000: off -= 0x1000000
+            out.add(a + 8 + 4 * off)
+    return out
+
+
+def pc_loaded(img, a):
+    """a word that an ldr / vldr reads pc-relative (literal pool data, not code)"""
+    for u in range(max(0, a - 0x1000), a, 4):
+        w = word_at(img, u)
+        if is_ldr_pc_lit(w):
+            imm = w & 0xFFF
+            if u + 8 + (imm if w & (1 << 23) else -imm) == a: return True
+        elif (w & 0xFF3F0E00) == 0xED1F0A00 and u + 8 + (4 * (w & 0xFF) if w & (1 << 23) else -4 * (w & 0xFF)) in (a, a - 4):
+            return True
+    return False
+
+
+def forge_anchors(img, uses, windows, entries):
+    """Forge plugin on MHGU Recomp: a pass-through hook near each literal's user. MHGU Recomp runs main compiled ahead
+    of time, where a literal is a constant: a Forge hook inside a function makes it run that function in its
+    interpreter, which reads the literal from memory. (On an emulator the hook changes nothing.) The hook's two
+    words must be movable (displaced_ok), not a branch target (its second word becomes an address), not literal pool
+    data, not a function entry, and in the user's function (no return or call target between them). windows:
+    [(start, end)] already taken by the hooks. Returns [anchor address], one per function as far as the rules tell."""
+    anchors = []
+
+    def same_fn(a, b):
+        lo, hi = min(a, b), max(a, b)
+        return not any(x in entries for x in range(lo + 4, hi + 4, 4)) and \
+            not any(is_return(word_at(img, x)) for x in range(lo, hi, 4))
+
+    for use in uses:
+        if any(same_fn(h, use) and abs(h - use) < 0x400 for h in anchors): continue
+        for d in sorted(range(-64, 68, 4), key=lambda d: (abs(d), d > 0)):
+            h = use + d
+            if h in entries or is_return(word_at(img, h - 4)) or word_at(img, h - 4) == 0: continue
+            if not all(displaced_ok(word_at(img, h + 4 * k)) for k in range(2)) or branch_into(img, h) is not None: continue
+            if pc_loaded(img, h) or pc_loaded(img, h + 4): continue
+            if any(h < e and s < h + 8 for s, e in windows): continue
+            if not same_fn(h, use): continue
+            anchors.append(h)
+            windows.append((h, h + 8))
+            break
+        else:
+            sys.exit('literal user %x: no place for its anchor hook (Forge plugin build)' % use)
+    return anchors
+
+
+def forge_tables_asm(img, lits, words):
+    """forge_tables.S (forge_plugin.c): the hooks, the literal patches and their anchors, with the anchors' stubs"""
+    entries = bl_targets(img)
+    if len({n for n, _ in HOOKS}) != len(HOOKS) or len({s for _, s in HOOKS}) != len(HOOKS): sys.exit('forge: a hook twice')
+    for name, site in HOOKS:
+        if name not in REPLACE_HOOKS and forge_own_tail(img, site) and site in entries:
+            sys.exit('hook %s: its words read pc at a function entry: no trampoline can replay them there' % name)
+    windows = [(s, s + 8) for _, s in HOOKS]
+    for site, _, _ in words:
+        if any(s <= site < e for s, e in windows): sys.exit('word patch %x: inside a hook\'s two words' % site)
+    anchors = forge_anchors(img, [use for _, use, _, _, _ in lits], windows, entries)
+    out = ['    .section .data.forge, "aw"', '    .align 2']
+
+    def table(sym, rows):
+        out.extend(['    .global %s' % sym, '    .hidden %s' % sym, '%s:' % sym] +
+                   ['    .word %s' % ', '.join(r) for r in rows] +
+                   ['    .global %s_n' % sym, '    .hidden %s_n' % sym, '%s_n: .word %d' % (sym, len(rows))])
+
+    table('forge_hooks', [(main_ref(site), '%s_tramp' % name,
+                           '0' if name in REPLACE_HOOKS or forge_own_tail(img, site) else '%s_ret' % name)
+                          for name, site in HOOKS] + [(main_ref(EQUIP_SIZE_FN), 'equip_size_forge', 'equip_size_gu')])
+    table('forge_lits', [(main_ref(lit), main_ref(use + 8), '%s + %d' % (sym, delta), '0x%08x' % old)
+                         for lit, use, sym, delta, old in lits])
+    table('forge_anchors', [(main_ref(h), 'anchor_%x' % h, 'anchor_%x_orig' % h) for h in anchors])
+    table('forge_eqsize', [(main_ref(site + 4), str(reg or 0)) for site, reg in EQUIP_SIZE_CALLS])
+    for h in anchors:   # Forge's original of the anchor: its two words, then h + 8
+        out += ['    .text', '    .align 2', 'anchor_%x:' % h, '    sub     sp, sp, #4', '    push    {r0}',
+                '    ldr     r0, .Lanchor_%x_off' % h, '.Lanchor_%x_pc:' % h, '    add     r0, pc, r0',
+                '    ldr     r0, [r0]', '    str     r0, [sp, #4]', '    pop     {r0, pc}',
+                '.Lanchor_%x_off: .word anchor_%x_orig - (.Lanchor_%x_pc + 8)' % (h, h, h),
+                '    .data', '    .align 2', 'anchor_%x_orig: .word 0' % h]
+    return '\n'.join(out) + '\n', anchors
+
+
+def forge_link(objs, elf):
+    """Forge plugin: link (no hook entry window, no DT_INIT: forge_onInit runs module_init), check the imports, write
+    FORGE_NRO; returns the symbols"""
+    run('ld.lld', '-shared', '-T', os.path.join(HERE, 'link.ld'), '--hash-style=sysv', '-z', 'norelro',
+        '-z', 'max-page-size=0x1000', '-o', elf, *objs)
+    und = {l.split()[-1] for l in run('llvm-nm', '-u', elf).splitlines() if l.strip()}
+    if not und <= FORGE_IMPORTS: sys.exit('Forge plugin build: imports Forge does not provide: %s' % (und - FORGE_IMPORTS))
+    exp = {l.split()[-1] for l in run('llvm-nm', '-D', '--defined-only', elf).splitlines() if l.strip()}
+    if not {'forge_onLoad', 'forge_onInit'} <= exp: sys.exit('Forge plugin build: forge_onLoad / forge_onInit not exported')
+    neon_check(elf)
+    open(os.path.join(OUT, FORGE_NRO), 'wb').write(nso.elf2nro(open(elf, 'rb').read()))
+    syms = {}
+    for line in run('llvm-nm', elf).splitlines():
+        p = line.split()
+        if len(p) == 3: syms[p[2]] = int(p[0], 16)
+    return syms
 
 
 def hookwin_asm(entries, windows):
@@ -1452,7 +1609,7 @@ def main():
                      % (name, site, PLUGIN_CHECKED[f], f))
         inc.append(trampoline(img, name, site))
     open(os.path.join(OUT, 'hooks.inc'), 'w').write('\n'.join(inc) + '\n' + equip_size_asm())
-    open(os.path.join(OUT, 'layout.inc'), 'w').write('    .equ MAIN_GAP, 0x%x\n' % MAIN_GAP)
+    open(os.path.join(OUT, 'layout.inc'), 'w').write('    .equ MAIN_GAP, 0x%x\n    .equ PORT_FORGE, %d\n' % (MAIN_GAP, FORGE))
     open(os.path.join(OUT, 'tables.S'), 'w').write(reg_tables_asm(img))
     errs = alloc.check()
     if errs: sys.exit('allocations.toml:\n  ' + '\n  '.join(errs))
@@ -1476,10 +1633,34 @@ def main():
     for d in mods:                                     # every registered monster's code, registry order
         srcs += sorted(glob.glob(os.path.join(d, '*.c')))
     srcs += [os.path.join(OUT, 'port_monsters.c'), os.path.join(OUT, 'tables.S')]
+    tables = dict({t[0]: t[1] for t in REG_TABLES}, **NOTES_TABLES)
+    lits = []                                          # (literal, user, table symbol, delta, old literal)
+    for lit, use, sym in LIT_PATCHES:
+        old = struct.unpack_from('<I', img, lit)[0]
+        delta = (use + 8 + old - tables[sym]) & 0xFFFFFFFF   # the code may address table + delta
+        if delta > 0x10: sys.exit('literal %x: expected %s (+small), got target %x' % (lit, sym, use + 8 + old))
+        lits.append((lit, use, sym, delta, old))
+    words = WORD_PATCHES + item_patches(img) + item_box_patches(img) + equip_box_patches(img)
+    for site, old, new in words:
+        if struct.unpack_from('<I', img, site)[0] != old: sys.exit('word patch %x: unexpected original' % site)
+    if FORGE:
+        asm, anchors = forge_tables_asm(img, lits, words)
+        open(os.path.join(OUT, 'forge_tables.S'), 'w').write(asm)
+        srcs += [os.path.join(HERE, 'forge_plugin.c'), os.path.join(OUT, 'forge_tables.S')]
     objs = [os.path.join(OUT, os.path.basename(path) + '.o') for path in srcs]
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as ex:   # run()'s exit comes out in source order
         list(ex.map(lambda path, o: run('clang', *CFLAGS, *EXTRA_DEFINES, *incs, '-c', path, '-o', o), srcs, objs))
     elf = os.path.join(OUT, 'subsdk1.elf')
+    if FORGE:
+        syms = forge_link(objs, elf)
+        recs = b''.join(struct.pack('>IH', site + 0x100, 4) + struct.pack('<I', new) for site, _, new in words)
+        open(os.path.join(OUT, MAIN_BUILD_ID + '.ips'), 'wb').write(b'IPS32' + recs + b'EEOF')
+        with open(os.path.join(OUT, 'symbols.txt'), 'w') as f:   # (module offsets: its base is Forge's choice)
+            for k, v in sorted(syms.items(), key=lambda kv: kv[1]):
+                f.write('%08x %s\n' % (v, k))
+        print('built %s: %d hooks, %d literal patches, %d anchors; the IPS has the %d word patches' % (
+            FORGE_NRO, len(HOOKS) + 1, len(lits), len(anchors), len(words)))
+        return
     win_src, win_obj = os.path.join(OUT, 'hookwin.S'), os.path.join(OUT, 'hookwin.S.o')
 
     def link(entries):
@@ -1526,15 +1707,10 @@ def main():
         if delta % HOOKWIN_SPAN or not 0 < x < 256: sys.exit('hook %s: entry delta %#x not encodable' % (name, delta))
         patch = struct.pack('<I', 0xE28FF700 | x)           # add pc, pc, #(x ror 14) = x << 18
         recs += struct.pack('>IH', site + 0x100, len(patch)) + patch
-    tables = dict({t[0]: t[1] for t in REG_TABLES}, **NOTES_TABLES)
-    for lit, use, sym in LIT_PATCHES:
-        old = struct.unpack_from('<I', img, lit)[0]
-        delta = (use + 8 + old - tables[sym]) & 0xFFFFFFFF   # the code may address table + delta
-        if delta > 0x10: sys.exit('literal %x: expected %s (+small), got target %x' % (lit, sym, use + 8 + old))
+    for lit, use, sym, delta, old in lits:
         new = (MODULE_BASE + syms[sym] - MAIN_BASE + delta - (use + 8)) & 0xFFFFFFFF
         recs += struct.pack('>IH', lit + 0x100, 4) + struct.pack('<I', new)
-    for site, old, new in WORD_PATCHES + item_patches(img) + item_box_patches(img) + equip_box_patches(img):
-        if struct.unpack_from('<I', img, site)[0] != old: sys.exit('word patch %x: unexpected original' % site)
+    for site, old, new in words:
         recs += struct.pack('>IH', site + 0x100, 4) + struct.pack('<I', new)
     p = 0
     while p < len(recs):                               # every patched byte, hooks or not, off the plugins' checks
